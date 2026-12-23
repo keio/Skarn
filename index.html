@@ -661,37 +661,73 @@ function step(dt){
 function ghostStep(){const g=G.ghost;if(!g||!g.data)return;const s=g.ship,f=(G.time-G.me.lapT)*10/3,i=Math.floor(f),d=g.data;s.m.g.visible=G.me.d>=0&&i*3+5<d.length;if(!s.m.g.visible)return;const t=f-i,q=track.diff(d[i*3+3],d[i*3]);s.d=d[i*3]+q*t;s.x=lerp(d[i*3+1],d[i*3+4],t);s.h=lerp(d[i*3+2],d[i*3+5],t);s.y=2.6}
 
 /* ---------- rooms without accounts (used when the game is hosted as an ordinary website) ----------
- Phones connect straight to each other over WebRTC. The free PeerJS service only introduces them.
- Each player has a random id; the host also answers at a "door" id made from the game code and tells newcomers who is inside. */
+ Two routes run side by side. Public MQTT relays carry everything at first, so players meet on any network, VPN included.
+ Phones that can reach each other directly (WebRTC, introduced by PeerJS) then switch to that faster route.
+ Relay messages are encrypted with a key made from the game code. */
+const RELAYS=window.skarnRelays||['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081/mqtt'];
+// just enough MQTT 3.1.1: connect, subscribe, publish, ping
+class Relay{
+ constructor(url,topic,onData,onUp){Object.assign(this,{url,topic,onData,onUp,up:false,dead:false});this.dial()}
+ pack(type,...parts){const n=parts.reduce((a,p)=>a+p.length,0),h=[type];let x=n;do{let b=x%128;x=Math.floor(x/128);if(x)b|=128;h.push(b)}while(x);const o=new Uint8Array(h.length+n);o.set(h);let i=h.length;for(const p of parts){o.set(p,i);i+=p.length}return o}
+ str(s){const b=new TextEncoder().encode(s);return new Uint8Array([b.length>>8,b.length&255,...b])}
+ dial(){if(this.dead)return;let w;try{w=this.ws=new WebSocket(this.url,'mqtt')}catch(e){this.again();return}
+  w.binaryType='arraybuffer';let buf=new Uint8Array(0);const late=setTimeout(()=>{if(!this.up)w.close()},9000);
+  w.onopen=()=>w.send(this.pack(0x10,this.str('MQTT'),[4,2,0,40],this.str('skarn'+Math.random().toString(36).slice(2,14))));
+  w.onmessage=e=>{if(!(e.data instanceof ArrayBuffer))return;const d=new Uint8Array(e.data),j=new Uint8Array(buf.length+d.length);j.set(buf);j.set(d,buf.length);buf=j;
+   for(;;){let n=0,m=1,i=1,b;do{if(i>=buf.length)return;b=buf[i++];n+=(b&127)*m;m*=128}while(b&128&&i<5);
+    if(n>20000){w.close();return}
+    if(buf.length<i+n)return;
+    const t=buf[0]>>4,p=buf.slice(i,i+n);buf=buf.slice(i+n);
+    if(t===2){if(p[1]===0)w.send(this.pack(0x82,[0,1],this.str(this.topic),[0]));else w.close()}
+    else if(t===9){if(p[2]===128){w.close();return}clearTimeout(late);this.up=true;this.onUp()}
+    else if(t===3){const l=p[0]<<8|p[1];this.onData(p.slice(2+l))}}};
+  w.onclose=()=>{clearTimeout(late);if(this.ws===w){this.up=false;this.again()}};
+  clearInterval(this.pi);this.pi=setInterval(()=>{if(this.up)w.send(this.pack(0xC0))},18000)}
+ again(){if(!this.dead)setTimeout(()=>this.dial(),2500)}
+ pub(b){if(this.up&&this.ws.readyState===1&&this.ws.bufferedAmount<40000)this.ws.send(this.pack(0x30,this.str(this.topic),b))}
+ end(){this.dead=true;this.up=false;clearInterval(this.pi);if(this.ws)this.ws.close()}
+}
 const PeerRooms={own:true,
- lib(){return this.p||(this.p=new Promise((ok,no)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';s.integrity='sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR';s.crossOrigin='anonymous';s.onload=ok;s.onerror=()=>{this.p=null;s.remove();no({text:'Could not load the connection service. Check your internet and try again.'})};document.head.append(s)}))},
- open(id){return new Promise((ok,no)=>{const o=window.skarnPeer||{},p=id?new Peer(id,o):new Peer(o),t=setTimeout(()=>{p.destroy();no({text:'The connection service did not answer. Try again.'})},12000);p.on('open',()=>{clearTimeout(t);ok(p)});p.on('error',e=>{if(!p.open){clearTimeout(t);p.destroy();no({type:e.type,text:'Could not reach the connection service. Try again.'})}})})},
+ lib(){return this.p||(this.p=new Promise((ok,no)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';s.integrity='sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR';s.crossOrigin='anonymous';s.onload=ok;s.onerror=()=>{this.p=null;no()};document.head.append(s)}))},
  async join(name,make){
-  await this.lib();const door='skarn3d-'+name,main=await this.open(),me=main.id,links=new Map,subs=[],okId=i=>typeof i==='string'&&/^[A-Za-z0-9-]{8,64}$/.test(i)&&i!==me;
-  let mine={},seq=0,snap=[],gate=null,opening=false,closed=false,dirty=false,queued=0,first=null;
-  const live=()=>[...links].filter(([,l])=>l.data&&Date.now()-l.at<8000);
+  const enc=new TextEncoder,hash=async t=>new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(t))),hex=b=>[...b].map(v=>v.toString(16).padStart(2,'0')).join('');
+  const topic='skarn3d/r2/'+hex(await hash('topic:'+name)).slice(0,24),key=await crypto.subtle.importKey('raw',await hash('key:skarn3d:'+name),'AES-GCM',false,['encrypt','decrypt']);
+  const me='sk'+hex(crypto.getRandomValues(new Uint8Array(9))),okId=i=>typeof i==='string'&&/^sk[0-9a-f]{18}$/.test(i)&&i!==me,P=new Map,subs=[],wait=ms=>new Promise(r=>setTimeout(r,ms));
+  let mine={},seq=0,snap=[],closed=false,dirty=false,queued=0,main=null,lastSlow=0,lastFast=0,heard=null,up=null;
+  const live=()=>[...P].filter(([,l])=>l.data&&Date.now()-l.at<8000);
   const build=()=>{snap=[{peer:me,sameTab:true,kind:'viewer',presence:Object.assign({},mine)},...live().map(([peer,l])=>({peer,sameTab:false,kind:'viewer',presence:l.data}))];if(!dirty){dirty=true;setTimeout(()=>{dirty=false;if(!closed)subs.forEach(f=>f({peers:snap}))},8)}};
-  const send=()=>{if(closed)return;const m={s:++seq,p:mine,m:[...links].filter(([,l])=>l.c.open).map(([i])=>i)};for(const[,l]of links)if(l.c.open&&(!l.c.dataChannel||l.c.dataChannel.bufferedAmount<60000))try{l.c.send(m)}catch(e){}};
-  const soon=()=>{if(!queued)queued=setTimeout(()=>{queued=0;send()},33)};
-  const wire=c=>{const old=links.get(c.peer);if(old&&old.c!==c&&old.c.open){c.on('open',()=>c.close());return}if(!old&&links.size>=7){c.on('open',()=>c.close());return}const l={c,s:0,at:0,data:null};links.set(c.peer,l);
-   c.on('open',soon);c.on('data',d=>{if(!d||typeof d!=='object'||!(d.s>l.s)||!d.p||typeof d.p!=='object')return;l.s=d.s;l.at=Date.now();l.data=d.p;build();if(first){first();first=null}
-    if(Array.isArray(d.m))for(const i of d.m.slice(0,8))if(okId(i)&&!links.has(i)&&me<i)dial(i)});
-   const end=()=>{if(links.get(c.peer)===l){links.delete(c.peer);build()}};c.on('close',end);c.on('error',end);setTimeout(()=>{if(!c.open)end()},15000)};
-  const dial=i=>{if(!closed&&links.size<7&&!main.disconnected)wire(main.connect(i,{label:'m',serialization:'json'}))};
-  main.on('connection',c=>okId(c.peer)?wire(c):c.close());main.on('disconnected',()=>{if(!closed)setTimeout(()=>{if(!closed&&main.disconnected&&!main.destroyed)main.reconnect()},2000)});main.on('error',()=>{});
-  const guests=new Map; // newcomers just let in, so two people arriving together still find each other
-  const hold=async()=>{opening=true;try{const g=await this.open(door);if(closed){g.destroy();return}gate=g;g.on('error',()=>{});g.on('disconnected',()=>{if(gate===g){gate=null;g.destroy()}});
-    g.on('connection',c=>c.on('open',()=>{const now=Date.now();for(const[i,t]of guests)if(now-t>15000)guests.delete(i);const ids=[...new Set([me,...live().map(x=>x[0]),...guests.keys()])].filter(i=>i!==c.peer);if(ids.length>=8)c.send({full:1});else{guests.set(c.peer,now);c.send({ids})}setTimeout(()=>c.close(),3000)}))}finally{opening=false}};
-  const quit=()=>{closed=true;clearInterval(beat);if(gate)gate.destroy();main.destroy()};
-  // once a second: stay visible, and let whoever has been here longest keep the door
-  const beat=setInterval(()=>{send();build();const j=p=>Number.isFinite(p.j)?p.j:1e15,lead=live().every(([i,l])=>j(mine)<j(l.data)||(j(mine)===j(l.data)&&me<i));if(mine.n!=null&&lead&&!gate&&!opening)hold().catch(()=>{});else if(!lead&&gate){gate.destroy();gate=null}},1000);
+  // one message from another player, by either route; the sequence number drops repeats
+  const get=(d,via)=>{if(closed||!d||typeof d!=='object'||!okId(d.i))return;
+   if(d.bye){const l=P.get(d.i);if(l){if(l.c)l.c.close();P.delete(d.i);build()}return}
+   if(d.hi){lastSlow=0;soon()}
+   if(!d.p||typeof d.p!=='object'||d.p.n==null)return;
+   let l=P.get(d.i);if(!l){for(const[i,q]of P)if(Date.now()-q.at>8000&&!(q.c&&q.c.open))P.delete(i);if(P.size>=8)return;l={s:0,at:0,data:null,c:null,direct:0,via:{},tries:0,next:0};P.set(d.i,l);lastSlow=0;soon()}
+   if(via==='d')l.direct=Date.now();else l.via[via]=Date.now();
+   if(!(d.s>l.s))return;l.s=d.s;l.at=Date.now();l.data=d.p;build();if(heard)heard()};
+  const relays=RELAYS.map((u,n)=>new Relay(u,topic,async b=>{try{const t=await crypto.subtle.decrypt({name:'AES-GCM',iv:b.slice(0,12)},key,b.slice(12));get(JSON.parse(new TextDecoder().decode(t)),n)}catch(e){}},()=>{lastSlow=0;soon();if(up)up()}));
+  const relay=async(m,to)=>{const iv=crypto.getRandomValues(new Uint8Array(12)),c=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},key,enc.encode(JSON.stringify(m)))),b=new Uint8Array(12+c.length);b.set(iv);b.set(c,12);for(const r of to)r.pub(b)};
+  const send=()=>{if(closed||mine.n==null)return;const now=Date.now(),m={i:me,s:++seq,p:mine},need=[];
+   for(const[,l]of live()){let ok=false;if(l.c&&l.c.open){try{if(!l.c.dataChannel||l.c.dataChannel.bufferedAmount<60000)l.c.send(m);ok=now-l.direct<2500}catch(e){}}if(!ok)need.push(l)}
+   if(now-lastSlow>=950){lastSlow=lastFast=now;relay(m,relays)} // once a second to everyone on every relay
+   else if(need.length&&now-lastFast>=62){lastFast=now;const best=relays.findIndex((r,n)=>r.up&&need.every(l=>now-(l.via[n]||0)<3500));relay(m,best>=0?[relays[best]]:relays)}
+   else if(need.length)soon()};
+  const soon=()=>{if(!queued&&!closed)queued=setTimeout(()=>{queued=0;send()},33)};
+  // the direct route is only ever an upgrade, so every failure here is harmless
+  const wire=c=>{const l=P.get(c.peer);if(!l||l.c&&l.c.open){c.on('open',()=>c.close());return}
+   l.c=c;c.on('data',d=>{if(d&&d.i===c.peer)get(d,'d')});const end=()=>{if(l.c===c)l.c=null};c.on('close',end);c.on('error',end);c.on('open',soon);setTimeout(()=>{if(!c.open){end();try{c.close()}catch(e){}}},12000)};
+  if(!window.skarnNoDirect)this.lib().then(()=>{if(closed)return;main=new Peer(me,window.skarnPeer||{});main.on('connection',c=>okId(c.peer)?wire(c):c.close());main.on('error',()=>{});main.on('disconnected',()=>setTimeout(()=>{if(!closed&&main.disconnected&&!main.destroyed)main.reconnect()},3000))},()=>{});
+  const beat=setInterval(()=>{send();build();if(main&&main.open)for(const[i,l]of live())if(me<i&&!l.c&&l.tries<3&&Date.now()>l.next){l.tries++;l.next=Date.now()+20000;try{wire(main.connect(i,{label:'m',serialization:'json'}))}catch(e){}}},1000);
+  const quit=()=>{if(closed)return;closed=true;clearInterval(beat);const bye={i:me,bye:1};for(const[,l]of P)if(l.c&&l.c.open)try{l.c.send(bye)}catch(e){}relay(bye,relays);setTimeout(()=>{relays.forEach(r=>r.end());if(main)main.destroy()},400)};
   try{
-   if(make)await hold().catch(e=>{throw e.type==='unavailable-id'?{text:'That code is taken. Tap Create game again.'}:e});
-   else{const ids=await new Promise((ok,no)=>{const bad=e=>{if(!e||e.type==='peer-unavailable')no({text:'No game found with that code. Check it with the host.'})};main.on('error',bad);const c=main.connect(door,{label:'door',serialization:'json'});c.on('data',d=>{c.close();d&&d.full?no({text:'That game is full. Eight can play.'}):ok(d&&Array.isArray(d.ids)?d.ids.slice(0,7).filter(okId):[])});setTimeout(()=>no({text:'Could not reach the host. Try again, or use the same wifi.'}),15000)});
-    const got=new Promise((ok,no)=>{first=ok;setTimeout(()=>no({text:'Could not connect to the other phones. Some networks block this; the same wifi usually works.'}),15000)});ids.forEach(dial);await got}
+   if(!relays.some(r=>r.up))await Promise.race([new Promise(r=>{up=r}),wait(12000).then(()=>{throw{text:'Could not reach the game servers. Check your internet, or try another network.'}})]);
+   up=null;const first=new Promise(r=>{heard=r}),hello=()=>relay({i:me,hi:1},relays);hello();const again=setInterval(hello,1200);
+   try{const found=await Promise.race([first.then(()=>true),wait(make?1300:10000).then(()=>false)]);
+    if(make&&found)throw{text:'That code is taken. Tap Create game again.'};
+    if(!make){if(!found)throw{text:'No game found with that code. Check it with the host, and reload the page on both phones.'};await wait(700);if(live().length>=8)throw{text:'That game is full. Eight can play.'}}
+   }finally{clearInterval(again);heard=null}
   }catch(e){quit();throw e}
   build();
-  return{name,peers:()=>snap,presence(p){for(const k in p)if(p[k]===null)delete mine[k];else mine[k]=p[k];build();soon();return Promise.resolve()},onPeers(f){subs.push(f);setTimeout(()=>{if(!closed)f({peers:snap})},0);return()=>{}},leave(){quit();return Promise.resolve()}}}};
+  return{name,routes:()=>live().map(([,l])=>l.c&&l.c.open&&Date.now()-l.direct<2500?'direct':'relay'),peers:()=>snap,presence(p){for(const k in p)if(p[k]===null)delete mine[k];else mine[k]=p[k];build();soon();return Promise.resolve()},onPeers(f){subs.push(f);setTimeout(()=>{if(!closed)f({peers:snap})},0);return()=>{}},leave(){quit();return Promise.resolve()}}}};
 
 /* ---------- play together: rooms joined by a four-letter code ----------
  Everything travels as presence, so every signed-in person the game is shared with can play, whatever their role.
